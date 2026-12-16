@@ -111,8 +111,8 @@ fn bindings() -> &'static Mutex<HashMap<u32, HashMap<String, BindingHandler>>> {
 /// Which documents of a window may use its JS bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TrustPolicy {
-  /// Documents whose origin is in the list.
-  Origins(Vec<String>),
+  /// Documents whose origin is in the list. Never holds an opaque origin.
+  Origins(Vec<url::Origin>),
   /// Every document whose origin is not opaque.
   AnyOrigin,
 }
@@ -129,25 +129,44 @@ fn trust_policies() -> &'static Mutex<HashMap<u32, TrustPolicy>> {
 /// (`LAUFEY_APP_SCHEME` in the backends).
 const APP_SCHEME: &str = "app";
 
-/// Serialized origin of `url` (`scheme://host[:port]`), or `None` for an
-/// unparseable URL or an opaque origin (`data:`, `about:`, `file:`), which
-/// can never be trusted.
-fn origin_of(url: &str) -> Option<String> {
+/// Origin of `url`, or `None` for an unparseable URL or an opaque origin
+/// (`data:`, `about:`, `file:`), which can never be trusted: an opaque origin
+/// only equals itself, so it is never stored or compared.
+fn origin_of(url: &str) -> Option<url::Origin> {
   let url = url::Url::parse(url).ok()?;
   let origin = url.origin();
   if origin.is_tuple() {
-    return Some(origin.ascii_serialization());
+    return Some(origin);
   }
   // The `url` crate gives custom schemes an opaque origin, but the backends
   // register the app scheme as standard, so the engine gives its documents a
   // tuple origin. Other custom schemes stay opaque in the engine too.
-  let host = url
-    .host_str()
-    .filter(|h| url.scheme() == APP_SCHEME && !h.is_empty())?;
-  Some(match url.port() {
-    Some(port) => format!("{APP_SCHEME}://{host}:{port}"),
-    None => format!("{APP_SCHEME}://{host}"),
-  })
+  if url.scheme() != APP_SCHEME {
+    return None;
+  }
+  // The `url` crate keeps an opaque host as written; parse it as the host of
+  // a standard scheme, as the engines do, so it is lowercased and IDNA and
+  // IP literals are normalized.
+  let host =
+    url::Host::parse(url.host_str().filter(|h| !h.is_empty())?).ok()?;
+  // The app scheme has no default port; 0 stands for "no port" (see
+  // `serialize_origin`).
+  Some(url::Origin::Tuple(
+    APP_SCHEME.to_string(),
+    host,
+    url.port().unwrap_or(0),
+  ))
+}
+
+/// `origin` as the engines serialize it (`scheme://host[:port]`), the form the
+/// backends compare against `location.origin`.
+fn serialize_origin(origin: &url::Origin) -> String {
+  match origin {
+    url::Origin::Tuple(scheme, host, 0) if scheme == APP_SCHEME => {
+      format!("{scheme}://{host}")
+    }
+    _ => origin.ascii_serialization(),
+  }
 }
 
 /// Error returned by [`Window::set_trusted_origins`] for an entry that has an
@@ -181,12 +200,12 @@ fn is_trusted(window_id: u32, sender_url: Option<&str>) -> bool {
 /// Records `policy` for `window_id` and hands it to the backend, which then
 /// installs the bridge only in documents the policy trusts.
 fn apply_trust_policy(window_id: u32, policy: TrustPolicy) {
-  // Origins come from `origin_of`, which never yields a NUL byte.
+  // A serialized origin, built from parsed URL parts, never holds a NUL byte.
   let entries: Vec<CString> = match &policy {
     TrustPolicy::AnyOrigin => vec![CString::new("*").unwrap()],
     TrustPolicy::Origins(origins) => origins
       .iter()
-      .map(|o| CString::new(o.as_str()).unwrap())
+      .map(|o| CString::new(serialize_origin(o)).unwrap())
       .collect(),
   };
   trust_policies().lock().unwrap().insert(window_id, policy);
@@ -3621,6 +3640,38 @@ mod tests {
 
     bindings().lock().unwrap().remove(&WIN);
     trust_policies().lock().unwrap().remove(&WIN);
+  }
+
+  // Origins compare as parsed values, and reach the backends in the form the
+  // engines give `location.origin`.
+  #[test]
+  fn origins_compare_canonically_and_serialize_like_the_engines() {
+    let o = |url: &str| origin_of(url).unwrap();
+    assert_eq!(o("https://Example.test:443/a"), o("https://example.test/b"));
+    assert_ne!(o("http://example.test"), o("https://example.test"));
+    assert_ne!(o("http://127.0.0.1:8000"), o("http://localhost:8000"));
+    // App scheme hosts are normalized like those of a standard scheme.
+    assert_eq!(o("app://localhost/a"), o("app://LOCALHOST/b"));
+    assert_eq!(o("app://local%68ost/"), o("app://localhost/"));
+    assert_eq!(o("app://café.test/"), o("app://xn--caf-dma.test/"));
+    assert_ne!(o("app://localhost"), o("app://localhost:8080"));
+    for opaque in [
+      "data:text/html,x",
+      "about:blank",
+      "file:///x",
+      "custom://localhost",
+      "app://",
+      "app://%00/",
+    ] {
+      assert_eq!(origin_of(opaque), None, "{opaque}");
+    }
+
+    let s = |url: &str| serialize_origin(&o(url));
+    assert_eq!(s("https://Example.test:443/a"), "https://example.test");
+    assert_eq!(s("http://[::1]:9000/"), "http://[::1]:9000");
+    assert_eq!(s("app://LocalHost/index.html"), "app://localhost");
+    assert_eq!(s("app://localhost:8080/"), "app://localhost:8080");
+    assert_eq!(s("app://[::1]:8080/"), "app://[::1]:8080");
   }
 
   // Install the shared fake backend. BACKEND_API is a set-once global and the
